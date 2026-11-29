@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+
+      - name: Install Go 1.27.4 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            TGZ="go1.27.4.darwin-arm64.tar.gz"
+            SHA="91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"
+          else
+            TGZ="go1.27.4.linux-amd64.tar.gz"
+            SHA="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+          fi
+          curl -sSfLO "https://go.dev/dl/$TGZ"
+          echo "$SHA  $TGZ" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+          tar -C "$HOME/.local/opt" -xzf "$TGZ"
+          rm -f "$TGZ"
+          echo "$HOME/.local/opt/go/bin" >> "$GITHUB_PATH"
+
+      - name: Install OpenTofu v1.13.10 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            ZIP="tofu_1.13.10_darwin_arm64.zip"
+          else
+            ZIP="tofu_1.13.10_linux_amd64.zip"
+          fi
+          curl -sSfLO "https://github.com/opentofu/opentofu/releases/download/v1.13.10/tofu_1.13.10_SHA256SUMS"
+          curl -sSfLO "https://github.com/opentofu/opentofu/releases/download/v1.13.10/$ZIP"
+          grep " ${ZIP}$" tofu_1.13.10_SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+          python3 -c "import zipfile; zipfile.ZipFile('$ZIP').extract('tofu', '$HOME/.local/bin')"
+          chmod +x "$HOME/.local/bin/tofu"
+          rm -f "$ZIP" tofu_1.13.10_SHA256SUMS
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check gofmt
+        run: |
+          unfmt=$(gofmt -l .)
+          if [ -n "$unfmt" ]; then
+            echo "Files need gofmt:"
+            echo "$unfmt"
+            exit 1
+          fi
+
+      - name: Check go vet
+        run: go vet ./...
+
+      - name: Run unit, conformance (v1.json), and real OpenTofu E2E tests (-race)
+        run: go test -v -race -count=1 ./...
+
+      - name: Run planted-fault controls
+        if: matrix.os == 'ubuntu-24.04'
+        run: python3 tools/controls.py
+
+      - name: Verify reproducible static binary build
+        run: CGO_ENABLED=0 go build -trimpath -o dist/terraform-provider-gitbolt .

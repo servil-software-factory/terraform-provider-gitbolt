@@ -1,0 +1,8 @@
+/terraform-provider-gitbolt
+/dist
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+tools/__pycache__/
+*.pyc
