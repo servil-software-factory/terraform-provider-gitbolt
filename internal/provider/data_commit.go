@@ -262,7 +262,7 @@ func (d *commitDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 
-	repo, resolvedRef, err := gitbolt.OpenOrFetch(ctx, d.cfg.GitBinary, data.Repository.ValueString(), data.Ref.ValueString(), allowShallow)
+	repo, resolvedRef, err := gitbolt.OpenOrFetch(ctx, d.cfg.GitBinary, data.Repository.ValueString(), data.Ref.ValueString(), parsedRef.BaseRef, allowShallow)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to open or fetch repository", err.Error())
 		return

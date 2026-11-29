@@ -293,25 +293,66 @@ func (r *digestBoundTagResource) Read(ctx context.Context, req resource.ReadRequ
 }
 
 func (r *digestBoundTagResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan digestBoundTagModel
+	var plan, state digestBoundTagModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Only non-replacing attributes (push_remote, retain_on_destroy, require_carrying, allow_shallow) reach Update.
-	if !plan.PushRemote.IsNull() && !plan.PushRemote.IsUnknown() && plan.PushRemote.ValueString() != "" {
-		repo, err := gitbolt.OpenLocal(ctx, r.cfg.GitBinary, plan.Repository.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError("Failed to open repository", err.Error())
-			return
-		}
-		defer repo.Close()
-		if err := repo.PushRef(ctx, plan.PushRemote.ValueString(), plan.FullRef.ValueString()); err != nil {
+	// Preserve existing computed state fields and update only mutable non-replacing attributes.
+	state.RequireCarrying = plan.RequireCarrying
+	state.AllowShallow = plan.AllowShallow
+	state.PushRemote = plan.PushRemote
+	state.RetainOnDestroy = plan.RetainOnDestroy
+
+	repo, err := gitbolt.OpenLocal(ctx, r.cfg.GitBinary, state.Repository.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to open repository", err.Error())
+		return
+	}
+	defer repo.Close()
+
+	fullRef := state.FullRef.ValueString()
+	rawOID, err := repo.RevParse(ctx, fullRef)
+	if err != nil {
+		resp.Diagnostics.AddError("Digest-bound tag missing during update", err.Error())
+		return
+	}
+	commitOID, isCommit, err := gitbolt.PeelToCommit(repo, rawOID)
+	if err != nil || !isCommit {
+		resp.Diagnostics.AddError("Digest-bound tag invalid during update", fmt.Sprintf("%s: %v", fullRef, err))
+		return
+	}
+	pin, err := gitbolt.ExtractBlake3PinFromRefname(fullRef)
+	if err != nil || pin == nil {
+		resp.Diagnostics.AddError("Invalid state full_ref", fmt.Sprintf("%q: %v", fullRef, err))
+		return
+	}
+	rep, err := gitbolt.InspectCommitChain(repo, gitbolt.NewContextKeys(), commitOID, pin, state.AllowShallow.ValueBool(), true)
+	if err != nil {
+		resp.Diagnostics.AddError("Store error re-verifying tag on update", err.Error())
+		return
+	}
+	policy := "ignore"
+	if state.RequireCarrying.ValueBool() {
+		policy = "error"
+	}
+	if !enforceCommitPolicy(fullRef, rep, pin, policy, &resp.Diagnostics) {
+		return
+	}
+	state.CommitSHA1 = types.StringValue(commitOID.Hex())
+	state.Status = types.StringValue(string(rep.Status))
+	if rep.Digest != nil {
+		state.Blake3 = types.StringValue(rep.Digest.Hex())
+	}
+
+	if !state.PushRemote.IsNull() && !state.PushRemote.IsUnknown() && state.PushRemote.ValueString() != "" {
+		if err := repo.PushRef(ctx, state.PushRemote.ValueString(), fullRef); err != nil {
 			resp.Diagnostics.AddError("Failed to push digest-bound tag", err.Error())
 			return
 		}
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
 func (r *digestBoundTagResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

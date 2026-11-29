@@ -271,6 +271,8 @@ func ComputeCommitDigest(store ObjectStore, ctx *ContextKeys, tip OID, sess *Ver
 						} else {
 							return Digest{}, nil, fmt.Errorf("internal error: missing parent digest for %s", pOID.Hex())
 						}
+					} else {
+						return Digest{}, nil, fmt.Errorf("internal error: missing parent digest for %s", pOID.Hex())
 					}
 				}
 			}

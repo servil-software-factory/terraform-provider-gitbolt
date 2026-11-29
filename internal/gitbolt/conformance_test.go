@@ -382,7 +382,7 @@ func TestRealGitRepoVerifyTamperFileAndRemoteFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fetched, resolvedRef, err := OpenOrFetch(ctx, "git", "file://"+repoDir, "refs/tags/"+tagName, false)
+	fetched, resolvedRef, err := OpenOrFetch(ctx, "git", "file://"+repoDir, "refs/tags/"+tagName, "refs/tags/v1.0.0", false)
 	if err != nil {
 		t.Fatalf("OpenOrFetch: %v", err)
 	}

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -157,14 +158,28 @@ func OpenLocal(ctx context.Context, gitBin, dir string) (*GitRepo, error) {
 
 // OpenOrFetch opens a local repository directly, or fetches a remote repository
 // into a private mode-0700 ephemeral bare repository for verification.
+// If ref carries a client-side +blake3-<64-hex> suffix that does not exist as a
+// literal ref on the repository (e.g. refs/heads/main+blake3-<64-hex>), baseRef
+// is tried as fallback while the caller still enforces the extracted pin unconditionally.
 // Always call Close() on the returned GitRepo.
-func OpenOrFetch(ctx context.Context, gitBin, repoSpec, ref string, allowShallow bool) (*GitRepo, string, error) {
+func OpenOrFetch(ctx context.Context, gitBin, repoSpec, ref, baseRef string, allowShallow bool) (*GitRepo, string, error) {
 	if gitBin == "" {
 		gitBin = "git"
 	}
+	if strings.HasPrefix(repoSpec, "-") {
+		return nil, "", fmt.Errorf("invalid repository specification %q (must not start with '-')", repoSpec)
+	}
 	if !IsRemoteURL(repoSpec) {
 		r, err := OpenLocal(ctx, gitBin, repoSpec)
-		return r, ref, err
+		if err != nil {
+			return nil, "", err
+		}
+		if baseRef != "" && baseRef != ref {
+			if _, revErr := r.RevParse(ctx, ref); revErr != nil {
+				return r, baseRef, nil
+			}
+		}
+		return r, ref, nil
 	}
 
 	tmpDir, err := os.MkdirTemp("", "tf-gitbolt-*")
@@ -182,36 +197,63 @@ func OpenOrFetch(ctx context.Context, gitBin, repoSpec, ref string, allowShallow
 		return nil, "", fmt.Errorf("init ephemeral bare repo: %s (%w)", strings.TrimSpace(string(stderr)), err)
 	}
 
-	// Fetch target ref (full history unless allowShallow, so ancestry reaches roots).
-	// For remote refs, fetch cleanly into FETCH_HEAD (and tags if needed).
-	fetchArgs := []string{"fetch", "--quiet", "--no-tags"}
-	if allowShallow {
-		fetchArgs = append(fetchArgs, "--depth=1")
-	}
-	fetchArgs = append(fetchArgs, repoSpec, ref)
-	if _, stderr, err := runGitCmd(ctx, gitBin, tmpDir, fetchArgs...); err != nil {
-		// Retry fetching all refs/tags if ref is a bare tag/commit name or commit SHA.
-		fallbackArgs := []string{"fetch", "--quiet", repoSpec, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"}
-		if _, stderr2, err2 := runGitCmd(ctx, gitBin, tmpDir, fallbackArgs...); err2 != nil {
-			cleanup()
-			return nil, "", fmt.Errorf("fetch %q ref %q failed: %s / %s", repoSpec, ref, strings.TrimSpace(string(stderr)), strings.TrimSpace(string(stderr2)))
+	tryFetch := func(targetRef string) ([]byte, error) {
+		if targetRef == "" || strings.HasPrefix(targetRef, "-") {
+			return nil, fmt.Errorf("invalid ref %q", targetRef)
 		}
-		repo, err := OpenLocal(ctx, gitBin, tmpDir)
-		if err != nil {
-			cleanup()
-			return nil, "", err
+		fetchArgs := []string{"fetch", "--quiet", "--no-tags"}
+		if allowShallow {
+			fetchArgs = append(fetchArgs, "--depth=1")
 		}
-		repo.cleanupFn = cleanup
-		return repo, ref, nil
+		fetchArgs = append(fetchArgs, "--", repoSpec, targetRef)
+		_, stderr, err := runGitCmd(ctx, gitBin, tmpDir, fetchArgs...)
+		return stderr, err
 	}
 
+	// 1. Try literal ref first (e.g. a real digest-bound tag refs/tags/v1.0.0+blake3-<64-hex>).
+	stderr, err := tryFetch(ref)
+	if err == nil {
+		repo, oerr := OpenLocal(ctx, gitBin, tmpDir)
+		if oerr != nil {
+			cleanup()
+			return nil, "", oerr
+		}
+		repo.cleanupFn = cleanup
+		return repo, "FETCH_HEAD", nil
+	}
+
+	// 2. If ref carried a client-side +blake3-<64-hex> suffix on a plain remote ref (e.g. refs/heads/main+blake3-...),
+	// try fetching baseRef directly!
+	if baseRef != "" && baseRef != ref {
+		if _, errBase := tryFetch(baseRef); errBase == nil {
+			repo, oerr := OpenLocal(ctx, gitBin, tmpDir)
+			if oerr != nil {
+				cleanup()
+				return nil, "", oerr
+			}
+			repo.cleanupFn = cleanup
+			return repo, "FETCH_HEAD", nil
+		}
+	}
+
+	// 3. Fallback: fetch all heads/tags (for commit SHA or short tag name), always using `--`.
+	fallbackArgs := []string{"fetch", "--quiet", "--", repoSpec, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"}
+	if _, stderr2, err2 := runGitCmd(ctx, gitBin, tmpDir, fallbackArgs...); err2 != nil {
+		cleanup()
+		return nil, "", fmt.Errorf("fetch %q ref %q failed: %s / %s", repoSpec, ref, strings.TrimSpace(string(stderr)), strings.TrimSpace(string(stderr2)))
+	}
 	repo, err := OpenLocal(ctx, gitBin, tmpDir)
 	if err != nil {
 		cleanup()
 		return nil, "", err
 	}
 	repo.cleanupFn = cleanup
-	return repo, "FETCH_HEAD", nil
+	if baseRef != "" && baseRef != ref {
+		if _, revErr := repo.RevParse(ctx, ref); revErr != nil {
+			return repo, baseRef, nil
+		}
+	}
+	return repo, ref, nil
 }
 
 func loadShallowOIDs(shallowPath string) (map[OID]struct{}, error) {
@@ -246,19 +288,34 @@ func (r *GitRepo) HasShallow() bool {
 	return len(r.shallow) > 0
 }
 
-// Close shuts down the streaming cat-file process and cleans up any ephemeral clone.
+// Close shuts down the streaming cat-file process (killing it if it fails to
+// exit promptly after stdin EOF) and cleans up any ephemeral clone.
 func (r *GitRepo) Close() {
 	r.mu.Lock()
 	if r.batchIn != nil {
 		_ = r.batchIn.Close()
 		r.batchIn = nil
 	}
-	if r.batchCmd != nil {
-		_ = r.batchCmd.Wait()
-		r.batchCmd = nil
-		r.batchOut = nil
-	}
+	cmd := r.batchCmd
+	r.batchCmd = nil
+	r.batchOut = nil
 	r.mu.Unlock()
+
+	if cmd != nil {
+		done := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-done
+		}
+	}
 	if r.cleanupFn != nil {
 		r.cleanupFn()
 		r.cleanupFn = nil
@@ -310,7 +367,7 @@ func (r *GitRepo) ReadObject(oid OID) (string, []byte, error) {
 		return "", nil, &StoreError{Missing: true, Message: fmt.Sprintf("missing git object %s", hexID)}
 	}
 	fields := strings.Split(line, " ")
-	if len(fields) != 3 {
+	if len(fields) != 3 || fields[0] != hexID {
 		return "", nil, &StoreError{Message: fmt.Sprintf("unexpected cat-file header %q for %s", line, hexID)}
 	}
 	kind := fields[1]
@@ -535,7 +592,10 @@ func (r *GitRepo) DeleteRef(ctx context.Context, fullRef string) error {
 
 // PushRef pushes a single ref to remote.
 func (r *GitRepo) PushRef(ctx context.Context, remote, fullRef string) error {
-	_, stderr, err := runGitCmd(ctx, r.GitBin, "", "--git-dir", r.GitDir, "push", "--quiet", remote, fullRef+":"+fullRef)
+	if strings.HasPrefix(remote, "-") || strings.HasPrefix(fullRef, "-") {
+		return fmt.Errorf("invalid push target remote=%q ref=%q", remote, fullRef)
+	}
+	_, stderr, err := runGitCmd(ctx, r.GitBin, "", "--git-dir", r.GitDir, "push", "--quiet", "--", remote, fullRef+":"+fullRef)
 	if err != nil {
 		return fmt.Errorf("git push %s %s: %s (%w)", remote, fullRef, strings.TrimSpace(string(stderr)), err)
 	}
@@ -544,7 +604,10 @@ func (r *GitRepo) PushRef(ctx context.Context, remote, fullRef string) error {
 
 // DeleteRemoteRef deletes a single ref on remote.
 func (r *GitRepo) DeleteRemoteRef(ctx context.Context, remote, fullRef string) error {
-	_, stderr, err := runGitCmd(ctx, r.GitBin, "", "--git-dir", r.GitDir, "push", "--quiet", remote, ":"+fullRef)
+	if strings.HasPrefix(remote, "-") || strings.HasPrefix(fullRef, "-") {
+		return fmt.Errorf("invalid push delete target remote=%q ref=%q", remote, fullRef)
+	}
+	_, stderr, err := runGitCmd(ctx, r.GitBin, "", "--git-dir", r.GitDir, "push", "--quiet", "--", remote, ":"+fullRef)
 	if err != nil {
 		return fmt.Errorf("git push %s :%s: %s (%w)", remote, fullRef, strings.TrimSpace(string(stderr)), err)
 	}

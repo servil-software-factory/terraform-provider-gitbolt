@@ -225,6 +225,11 @@ data "gitbolt_commit" "remote_bound" {
   ref        = "refs/tags/` + boundTag + `"
 }
 
+data "gitbolt_commit" "remote_client_pinned_branch" {
+  repository = "file://` + remoteBare + `"
+  ref        = "refs/heads/main+blake3-` + carryingB3.Hex() + `"
+}
+
 data "gitbolt_commit" "sam_transparent" {
   repository     = "` + repoDir + `"
   ref            = "refs/heads/sam-plain"
@@ -259,7 +264,8 @@ locals {
   b3_file   = provider::gitbolt::blake3_file("` + localArtifact + `")
 }
 
-output "remote_verified" { value = data.gitbolt_commit.remote_bound.verified }
+output "remote_verified"         { value = data.gitbolt_commit.remote_bound.verified }
+output "remote_branch_pin_ok"    { value = data.gitbolt_commit.remote_client_pinned_branch.verified }
 output "remote_blake3"   { value = data.gitbolt_commit.remote_bound.blake3 }
 output "remote_ancestry" { value = data.gitbolt_commit.remote_bound.ancestry_kind }
 output "sam_status"      { value = data.gitbolt_commit.sam_transparent.status }
@@ -293,8 +299,8 @@ output "fn_b3_match"     { value = local.b3_str == local.b3_file }
 		t.Fatalf("unmarshal outputs: %v\n%s", err, outJSON)
 	}
 
-	if outputs["remote_verified"].Value != true {
-		t.Fatalf("expected remote_verified=true, got %v", outputs["remote_verified"].Value)
+	if outputs["remote_verified"].Value != true || outputs["remote_branch_pin_ok"].Value != true {
+		t.Fatalf("expected remote_verified & remote_branch_pin_ok=true, got %v / %v", outputs["remote_verified"].Value, outputs["remote_branch_pin_ok"].Value)
 	}
 	if outputs["remote_blake3"].Value != carryingB3.Hex() {
 		t.Fatalf("remote_blake3 mismatch: %v != %s", outputs["remote_blake3"].Value, carryingB3.Hex())
@@ -331,8 +337,22 @@ output "fn_b3_match"     { value = local.b3_str == local.b3_file }
 	if tamperOut, err := runTofu(t, tfDir, cliCfg, "plan", "-no-color"); err == nil {
 		t.Fatalf("expected tofu plan to FAIL when digest-bound tag was moved to a different commit!\n%s", tamperOut)
 	}
-	// Restore honest tag and verify tofu destroy removes both local & remote tag!
+	// Restore honest tag, test in-place Update (retain_on_destroy toggle preserves computed state),
+	// and verify tofu destroy removes both local & remote tag!
 	runGit(t, repoDir, "update-ref", "refs/tags/deploy/prod+blake3-"+carryingB3.Hex(), carryingOID.Hex())
+	updatedTF := strings.Replace(mainTF, `push_remote   = "origin"`, "push_remote       = \"origin\"\n  retain_on_destroy = true", 1)
+	if err := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(updatedTF), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if upOut, err := runTofu(t, tfDir, cliCfg, "apply", "-auto-approve", "-no-color"); err != nil {
+		t.Fatalf("in-place update apply failed:\n%s", upOut)
+	}
+	if err := os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(mainTF), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if upOut2, err := runTofu(t, tfDir, cliCfg, "apply", "-auto-approve", "-no-color"); err != nil {
+		t.Fatalf("in-place restore apply failed:\n%s", upOut2)
+	}
 	if destOut, err := runTofu(t, tfDir, cliCfg, "destroy", "-auto-approve", "-no-color"); err != nil {
 		t.Fatalf("tofu destroy failed:\n%s", destOut)
 	}
