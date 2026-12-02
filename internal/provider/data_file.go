@@ -3,8 +3,6 @@ package provider
 import (
 	"context"
 	"encoding/base64"
-	"fmt"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -123,15 +121,9 @@ func (d *fileDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 }
 
 func (d *fileDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
+	if cfg := providerConfigFrom(req.ProviderData, &resp.Diagnostics); cfg != nil {
+		d.cfg = cfg
 	}
-	cfg, ok := req.ProviderData.(*ProviderConfig)
-	if !ok {
-		resp.Diagnostics.AddError("Unexpected provider data type", fmt.Sprintf("expected *ProviderConfig, got %T", req.ProviderData))
-		return
-	}
-	d.cfg = cfg
 }
 
 func (d *fileDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
@@ -141,67 +133,28 @@ func (d *fileDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		return
 	}
 
-	wantDigest, missingPolicy, allowShallow, parsedRef, diags := resolveVerifyInputs(
-		d.cfg, data.Ref.ValueString(), data.ExpectBlake3, data.MissingPolicy, data.AllowShallow,
+	vc := openAndVerifyCommit(
+		ctx, d.cfg, data.Repository.ValueString(), data.Ref.ValueString(),
+		data.ExpectBlake3, data.MissingPolicy, data.AllowShallow, false, &resp.Diagnostics,
 	)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
+	if vc == nil {
 		return
 	}
-
-	repo, resolvedRef, err := gitbolt.OpenOrFetch(ctx, d.cfg.GitBinary, data.Repository.ValueString(), data.Ref.ValueString(), parsedRef.BaseRef, allowShallow)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to open or fetch repository", err.Error())
-		return
-	}
-	defer repo.Close()
-
-	rawOID, err := repo.RevParse(ctx, resolvedRef)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to resolve ref", err.Error())
-		return
-	}
-	commitOID, isCommit, err := gitbolt.PeelToCommit(repo, rawOID)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to peel ref to commit", err.Error())
-		return
-	}
-	if !isCommit {
-		resp.Diagnostics.AddError("Ref does not peel to a commit", fmt.Sprintf("ref %q resolved to non-commit object %s", data.Ref.ValueString(), rawOID.Hex()))
-		return
-	}
-
-	ck := gitbolt.NewContextKeys()
-	rep, err := gitbolt.InspectCommitChain(repo, ck, commitOID, wantDigest, allowShallow, true)
-	if err != nil {
-		resp.Diagnostics.AddError("Git object store error during verification", err.Error())
-		return
-	}
-	if !enforceCommitPolicy(data.Ref.ValueString(), rep, wantDigest, missingPolicy, &resp.Diagnostics) {
-		return
-	}
+	defer vc.repo.Close()
+	rep := vc.report
 
 	// Read file directly from the exact verified commitOID (zero TOCTOU).
-	rawBytes, mode, err := gitbolt.ReadFileFromCommit(repo, commitOID, data.Path.ValueString())
+	rawBytes, mode, err := gitbolt.ReadFileFromCommit(vc.repo, vc.commitOID, data.Path.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read file from verified commit tree", err.Error())
 		return
 	}
 
 	plainSum := blake3.Sum256(rawBytes)
-	b3Hex := ""
-	boundRef := ""
+	b3Hex, boundRef := formatDigestBoundRef(vc.parsedRef.BaseRef, rep)
 	idPrefix := rep.CommitOID.Hex()
-	if rep.Digest != nil {
-		b3Hex = rep.Digest.Hex()
+	if b3Hex != "" {
 		idPrefix = b3Hex
-		baseRef := parsedRef.BaseRef
-		if strings.ContainsAny(baseRef, " \t\r\n^~:") || strings.Contains(baseRef, "..") {
-			baseRef = rep.CommitOID.Hex()
-		}
-		if br, err := gitbolt.BindDigestRef(baseRef, b3Hex); err == nil {
-			boundRef = br
-		}
 	}
 
 	data.ID = types.StringValue(idPrefix + ":" + data.Path.ValueString())

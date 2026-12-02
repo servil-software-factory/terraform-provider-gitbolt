@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/function"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -24,6 +25,18 @@ type ProviderConfig struct {
 	GitBinary            string
 	DefaultMissingPolicy string
 	DefaultAllowShallow  bool
+}
+
+func providerConfigFrom(providerData any, diags *diag.Diagnostics) *ProviderConfig {
+	if providerData == nil {
+		return nil
+	}
+	cfg, ok := providerData.(*ProviderConfig)
+	if !ok {
+		diags.AddError("Unexpected provider data type", fmt.Sprintf("expected *ProviderConfig, got %T", providerData))
+		return nil
+	}
+	return cfg
 }
 
 type GitBoltProvider struct {

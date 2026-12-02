@@ -210,29 +210,29 @@ func OpenOrFetch(ctx context.Context, gitBin, repoSpec, ref, baseRef string, all
 		return stderr, err
 	}
 
-	// 1. Try literal ref first (e.g. a real digest-bound tag refs/tags/v1.0.0+blake3-<64-hex>).
-	stderr, err := tryFetch(ref)
-	if err == nil {
+	openTemp := func() (*GitRepo, error) {
 		repo, oerr := OpenLocal(ctx, gitBin, tmpDir)
 		if oerr != nil {
 			cleanup()
-			return nil, "", oerr
+			return nil, oerr
 		}
 		repo.cleanupFn = cleanup
-		return repo, "FETCH_HEAD", nil
+		return repo, nil
+	}
+
+	// 1. Try literal ref first (e.g. a real digest-bound tag refs/tags/v1.0.0+blake3-<64-hex>).
+	stderr, err := tryFetch(ref)
+	if err == nil {
+		repo, oerr := openTemp()
+		return repo, "FETCH_HEAD", oerr
 	}
 
 	// 2. If ref carried a client-side +blake3-<64-hex> suffix on a plain remote ref (e.g. refs/heads/main+blake3-...),
 	// try fetching baseRef directly!
 	if baseRef != "" && baseRef != ref {
 		if _, errBase := tryFetch(baseRef); errBase == nil {
-			repo, oerr := OpenLocal(ctx, gitBin, tmpDir)
-			if oerr != nil {
-				cleanup()
-				return nil, "", oerr
-			}
-			repo.cleanupFn = cleanup
-			return repo, "FETCH_HEAD", nil
+			repo, oerr := openTemp()
+			return repo, "FETCH_HEAD", oerr
 		}
 	}
 
@@ -242,12 +242,10 @@ func OpenOrFetch(ctx context.Context, gitBin, repoSpec, ref, baseRef string, all
 		cleanup()
 		return nil, "", fmt.Errorf("fetch %q ref %q failed: %s / %s", repoSpec, ref, strings.TrimSpace(string(stderr)), strings.TrimSpace(string(stderr2)))
 	}
-	repo, err := OpenLocal(ctx, gitBin, tmpDir)
+	repo, err := openTemp()
 	if err != nil {
-		cleanup()
 		return nil, "", err
 	}
-	repo.cleanupFn = cleanup
 	if baseRef != "" && baseRef != ref {
 		if _, revErr := repo.RevParse(ctx, ref); revErr != nil {
 			return repo, baseRef, nil

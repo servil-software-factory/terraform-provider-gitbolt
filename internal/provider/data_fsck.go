@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -90,15 +89,9 @@ func (d *fsckDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 }
 
 func (d *fsckDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
+	if cfg := providerConfigFrom(req.ProviderData, &resp.Diagnostics); cfg != nil {
+		d.cfg = cfg
 	}
-	cfg, ok := req.ProviderData.(*ProviderConfig)
-	if !ok {
-		resp.Diagnostics.AddError("Unexpected provider data type", fmt.Sprintf("expected *ProviderConfig, got %T", req.ProviderData))
-		return
-	}
-	d.cfg = cfg
 }
 
 func (d *fsckDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
@@ -108,13 +101,9 @@ func (d *fsckDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		return
 	}
 
-	policy := d.cfg.DefaultMissingPolicy
-	if !data.MissingPolicy.IsNull() && !data.MissingPolicy.IsUnknown() && data.MissingPolicy.ValueString() != "" {
-		policy = data.MissingPolicy.ValueString()
-	}
-	allowShallow := d.cfg.DefaultAllowShallow
-	if !data.AllowShallow.IsNull() && !data.AllowShallow.IsUnknown() {
-		allowShallow = data.AllowShallow.ValueBool()
+	policy, allowShallow := resolvePolicyAndShallow(d.cfg, data.MissingPolicy, data.AllowShallow, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	repo, err := gitbolt.OpenLocal(ctx, d.cfg.GitBinary, data.Repository.ValueString())

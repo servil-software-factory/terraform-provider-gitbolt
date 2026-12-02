@@ -486,4 +486,18 @@ func TestRealGitRepoVerifyTamperFileAndRemoteFetch(t *testing.T) {
 	if sum.RefsChecked < 2 || sum.BoundRefs != 1 || sum.CarryingRefs != sum.RefsChecked {
 		t.Fatalf("unexpected FsckSummary: %+v", sum)
 	}
+
+	// Pin mismatch on a valid carrying commit must NOT populate sess.verified!
+	wrongPin, _ := ParseDigest(strings.Repeat("a", 64))
+	freshSess := NewVerifySession(false)
+	mmRep, err := InspectCommitChainInSession(repo, ck, carryingOID, &wrongPin, true, freshSess)
+	if err != nil {
+		t.Fatalf("unexpected store err on pin mismatch: %v", err)
+	}
+	if mmRep.Status != StatusDigestMismatch {
+		t.Fatalf("expected digest_mismatch on wrong pin, got %s", mmRep.Status)
+	}
+	if _, leaked := freshSess.verified[carryingOID]; leaked {
+		t.Fatalf("failed pin mismatch must not populate sess.verified")
+	}
 }

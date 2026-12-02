@@ -128,15 +128,9 @@ func (r *digestBoundTagResource) Schema(_ context.Context, _ resource.SchemaRequ
 }
 
 func (r *digestBoundTagResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
+	if cfg := providerConfigFrom(req.ProviderData, &resp.Diagnostics); cfg != nil {
+		r.cfg = cfg
 	}
-	cfg, ok := req.ProviderData.(*ProviderConfig)
-	if !ok {
-		resp.Diagnostics.AddError("Unexpected provider data type", fmt.Sprintf("expected *ProviderConfig, got %T", req.ProviderData))
-		return
-	}
-	r.cfg = cfg
 }
 
 func (r *digestBoundTagResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

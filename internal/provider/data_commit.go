@@ -148,15 +148,30 @@ func (d *commitDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 }
 
 func (d *commitDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
+	if cfg := providerConfigFrom(req.ProviderData, &resp.Diagnostics); cfg != nil {
+		d.cfg = cfg
 	}
-	cfg, ok := req.ProviderData.(*ProviderConfig)
-	if !ok {
-		resp.Diagnostics.AddError("Unexpected provider data type", fmt.Sprintf("expected *ProviderConfig, got %T", req.ProviderData))
-		return
+}
+
+func resolvePolicyAndShallow(
+	cfg *ProviderConfig,
+	policyVal types.String,
+	shallowVal types.Bool,
+	diags *diag.Diagnostics,
+) (missingPolicy string, allowShallow bool) {
+	missingPolicy = cfg.DefaultMissingPolicy
+	if !policyVal.IsNull() && !policyVal.IsUnknown() && policyVal.ValueString() != "" {
+		missingPolicy = policyVal.ValueString()
 	}
-	d.cfg = cfg
+	if missingPolicy != "error" && missingPolicy != "warn" && missingPolicy != "ignore" {
+		diags.AddError("Invalid missing_policy", fmt.Sprintf("expected \"error\", \"warn\", or \"ignore\", got %q", missingPolicy))
+		return "", false
+	}
+	allowShallow = cfg.DefaultAllowShallow
+	if !shallowVal.IsNull() && !shallowVal.IsUnknown() {
+		allowShallow = shallowVal.ValueBool()
+	}
+	return missingPolicy, allowShallow
 }
 
 // resolveVerifyInputs validates and reconciles ref pin, expect_blake3, missing_policy, and allow_shallow.
@@ -187,21 +202,89 @@ func resolveVerifyInputs(
 		diags.AddError("Conflicting BLAKE3 expectations", err.Error())
 		return
 	}
-
-	missingPolicy = cfg.DefaultMissingPolicy
-	if !policyVal.IsNull() && !policyVal.IsUnknown() && policyVal.ValueString() != "" {
-		missingPolicy = policyVal.ValueString()
-	}
-	if missingPolicy != "error" && missingPolicy != "warn" && missingPolicy != "ignore" {
-		diags.AddError("Invalid missing_policy", fmt.Sprintf("expected \"error\", \"warn\", or \"ignore\", got %q", missingPolicy))
-		return
-	}
-
-	allowShallow = cfg.DefaultAllowShallow
-	if !shallowVal.IsNull() && !shallowVal.IsUnknown() {
-		allowShallow = shallowVal.ValueBool()
-	}
+	missingPolicy, allowShallow = resolvePolicyAndShallow(cfg, policyVal, shallowVal, &diags)
 	return
+}
+
+type verifiedCommit struct {
+	repo      *gitbolt.GitRepo
+	commitOID gitbolt.OID
+	report    *gitbolt.VerifyReport
+	parsedRef gitbolt.ParsedDigestBoundRef
+}
+
+func openAndVerifyCommit(
+	ctx context.Context,
+	cfg *ProviderConfig,
+	repoSpec, refStr string,
+	expectStr, policyVal types.String,
+	shallowVal types.Bool,
+	verifySubmodules bool,
+	diags *diag.Diagnostics,
+) *verifiedCommit {
+	wantDigest, missingPolicy, allowShallow, parsedRef, inDiags := resolveVerifyInputs(cfg, refStr, expectStr, policyVal, shallowVal)
+	diags.Append(inDiags...)
+	if diags.HasError() {
+		return nil
+	}
+
+	repo, resolvedRef, err := gitbolt.OpenOrFetch(ctx, cfg.GitBinary, repoSpec, refStr, parsedRef.BaseRef, allowShallow)
+	if err != nil {
+		diags.AddError("Failed to open or fetch repository", err.Error())
+		return nil
+	}
+
+	rawOID, err := repo.RevParse(ctx, resolvedRef)
+	if err != nil {
+		repo.Close()
+		diags.AddError("Failed to resolve ref", err.Error())
+		return nil
+	}
+	commitOID, isCommit, err := gitbolt.PeelToCommit(repo, rawOID)
+	if err != nil {
+		repo.Close()
+		diags.AddError("Failed to peel ref to commit", err.Error())
+		return nil
+	}
+	if !isCommit {
+		repo.Close()
+		diags.AddError("Ref does not peel to a commit", fmt.Sprintf("ref %q resolved to non-commit object %s", refStr, rawOID.Hex()))
+		return nil
+	}
+
+	ck := gitbolt.NewContextKeys()
+	rep, err := gitbolt.InspectCommitChain(repo, ck, commitOID, wantDigest, allowShallow, true)
+	if err != nil {
+		repo.Close()
+		diags.AddError("Git object store error during verification", err.Error())
+		return nil
+	}
+	if verifySubmodules && rep.Status == gitbolt.StatusVerified {
+		if err := gitbolt.VerifyCheckedOutSubmodules(ctx, repo, ck, rep, allowShallow); err != nil {
+			repo.Close()
+			diags.AddError("Submodule verification failed", err.Error())
+			return nil
+		}
+	}
+	if !enforceCommitPolicy(refStr, rep, wantDigest, missingPolicy, diags) {
+		repo.Close()
+		return nil
+	}
+	return &verifiedCommit{repo: repo, commitOID: commitOID, report: rep, parsedRef: parsedRef}
+}
+
+func formatDigestBoundRef(baseRef string, rep *gitbolt.VerifyReport) (b3Hex, boundRef string) {
+	if rep.Digest == nil {
+		return "", ""
+	}
+	b3Hex = rep.Digest.Hex()
+	if strings.ContainsAny(baseRef, " \t\r\n^~:") || strings.Contains(baseRef, "..") {
+		baseRef = rep.CommitOID.Hex()
+	}
+	if br, err := gitbolt.BindDigestRef(baseRef, b3Hex); err == nil {
+		boundRef = br
+	}
+	return b3Hex, boundRef
 }
 
 // enforceCommitPolicy checks report against missing_policy and any explicit/ref digest pin.
@@ -254,68 +337,21 @@ func (d *commitDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 
-	wantDigest, missingPolicy, allowShallow, parsedRef, diags := resolveVerifyInputs(
-		d.cfg, data.Ref.ValueString(), data.ExpectBlake3, data.MissingPolicy, data.AllowShallow,
-	)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	repo, resolvedRef, err := gitbolt.OpenOrFetch(ctx, d.cfg.GitBinary, data.Repository.ValueString(), data.Ref.ValueString(), parsedRef.BaseRef, allowShallow)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to open or fetch repository", err.Error())
-		return
-	}
-	defer repo.Close()
-
-	rawOID, err := repo.RevParse(ctx, resolvedRef)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to resolve ref", err.Error())
-		return
-	}
-	commitOID, isCommit, err := gitbolt.PeelToCommit(repo, rawOID)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to peel ref to commit", err.Error())
-		return
-	}
-	if !isCommit {
-		resp.Diagnostics.AddError("Ref does not peel to a commit", fmt.Sprintf("ref %q resolved to non-commit object %s", data.Ref.ValueString(), rawOID.Hex()))
-		return
-	}
-
-	ck := gitbolt.NewContextKeys()
-	rep, err := gitbolt.InspectCommitChain(repo, ck, commitOID, wantDigest, allowShallow, true)
-	if err != nil {
-		resp.Diagnostics.AddError("Git object store error during verification", err.Error())
-		return
-	}
-
 	verifySubs := !data.VerifySubmodules.IsNull() && !data.VerifySubmodules.IsUnknown() && data.VerifySubmodules.ValueBool()
-	if verifySubs && rep.Status == gitbolt.StatusVerified {
-		if err := gitbolt.VerifyCheckedOutSubmodules(ctx, repo, ck, rep, allowShallow); err != nil {
-			resp.Diagnostics.AddError("Submodule verification failed", err.Error())
-			return
-		}
-	}
-
-	if !enforceCommitPolicy(data.Ref.ValueString(), rep, wantDigest, missingPolicy, &resp.Diagnostics) {
+	vc := openAndVerifyCommit(
+		ctx, d.cfg, data.Repository.ValueString(), data.Ref.ValueString(),
+		data.ExpectBlake3, data.MissingPolicy, data.AllowShallow, verifySubs, &resp.Diagnostics,
+	)
+	if vc == nil {
 		return
 	}
+	defer vc.repo.Close()
+	rep := vc.report
 
-	b3Hex := ""
-	boundRef := ""
+	b3Hex, boundRef := formatDigestBoundRef(vc.parsedRef.BaseRef, rep)
 	idVal := gitbolt.CanonicalProfileID + ":" + rep.CommitOID.Hex()
-	if rep.Digest != nil {
-		b3Hex = rep.Digest.Hex()
+	if b3Hex != "" {
 		idVal = gitbolt.CanonicalProfileID + ":" + b3Hex
-		baseRef := parsedRef.BaseRef
-		if strings.ContainsAny(baseRef, " \t\r\n^~:") || strings.Contains(baseRef, "..") {
-			baseRef = rep.CommitOID.Hex()
-		}
-		if br, err := gitbolt.BindDigestRef(baseRef, b3Hex); err == nil {
-			boundRef = br
-		}
 	}
 
 	graftHexes := make([]string, len(rep.ShallowGrafts))

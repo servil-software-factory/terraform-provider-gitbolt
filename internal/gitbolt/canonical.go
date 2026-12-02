@@ -249,6 +249,23 @@ func ScanUnknownBoltAlgorithms(raw []byte) []string {
 	return out
 }
 
+func parseBoltHeader(kind string, line []byte, unknownSet map[string]struct{}) (payload string, isB3 bool, err error) {
+	rest := line[len(kind)+1:]
+	sp := bytes.IndexByte(rest, ' ')
+	if sp <= 0 {
+		return "", false, fmt.Errorf("malformed %s header: missing algorithm token", kind)
+	}
+	algo := rest[:sp]
+	if !isValidAlgoToken(algo) {
+		return "", false, fmt.Errorf("malformed %s header: invalid algorithm token", kind)
+	}
+	if string(algo) != HeaderAlgoToken {
+		unknownSet[string(algo)] = struct{}{}
+		return "", false, nil
+	}
+	return string(rest[sp+1:]), true, nil
+}
+
 // ParseCommit parses a raw Git commit object and classifies its bolt-* headers
 // strictly per SPEC.md §3.1.
 func ParseCommit(raw []byte) (*ParsedCommit, error) {
@@ -302,17 +319,11 @@ func ParseCommit(raw []byte) (*ParsedCommit, error) {
 			parents = append(parents, oid)
 
 		case bytes.HasPrefix(line, []byte("bolt-tree ")):
-			rest := line[len("bolt-tree "):]
-			sp := bytes.IndexByte(rest, ' ')
-			if sp <= 0 {
-				return nil, errors.New("malformed bolt-tree header: missing algorithm token")
+			payload, isB3, err := parseBoltHeader("bolt-tree", line, unknownSet)
+			if err != nil {
+				return nil, err
 			}
-			algo := rest[:sp]
-			if !isValidAlgoToken(algo) {
-				return nil, errors.New("malformed bolt-tree header: invalid algorithm token")
-			}
-			if string(algo) != HeaderAlgoToken {
-				unknownSet[string(algo)] = struct{}{}
+			if !isB3 {
 				skipCont = true
 				continue
 			}
@@ -320,7 +331,6 @@ func ParseCommit(raw []byte) (*ParsedCommit, error) {
 			if hasBoltTree {
 				return nil, errors.New("malformed commit: duplicate bolt-tree blake3 header")
 			}
-			payload := string(rest[sp+1:])
 			parts := strings.Split(payload, " ")
 			if len(parts) != 2 {
 				return nil, fmt.Errorf("malformed bolt-tree blake3 header: expected <sha1> <blake3>, got %d fields", len(parts))
@@ -338,44 +348,32 @@ func ParseCommit(raw []byte) (*ParsedCommit, error) {
 			boltTreeDig = tDig
 
 		case bytes.HasPrefix(line, []byte("bolt-parent ")):
-			rest := line[len("bolt-parent "):]
-			sp := bytes.IndexByte(rest, ' ')
-			if sp <= 0 {
-				return nil, errors.New("malformed bolt-parent header: missing algorithm token")
+			payload, isB3, err := parseBoltHeader("bolt-parent", line, unknownSet)
+			if err != nil {
+				return nil, err
 			}
-			algo := rest[:sp]
-			if !isValidAlgoToken(algo) {
-				return nil, errors.New("malformed bolt-parent header: invalid algorithm token")
-			}
-			if string(algo) != HeaderAlgoToken {
-				unknownSet[string(algo)] = struct{}{}
+			if !isB3 {
 				skipCont = true
 				continue
 			}
 			lastWasBoltB3 = true
-			pDig, err := ParseDigest(string(rest[sp+1:]))
+			pDig, err := ParseDigest(payload)
 			if err != nil {
 				return nil, fmt.Errorf("malformed bolt-parent BLAKE3 digest: %w", err)
 			}
 			boltParents = append(boltParents, pDig)
 
 		case bytes.HasPrefix(line, []byte("bolt-gitlink ")):
-			rest := line[len("bolt-gitlink "):]
-			sp := bytes.IndexByte(rest, ' ')
-			if sp <= 0 {
-				return nil, errors.New("malformed bolt-gitlink header: missing algorithm token")
+			payload, isB3, err := parseBoltHeader("bolt-gitlink", line, unknownSet)
+			if err != nil {
+				return nil, err
 			}
-			algo := rest[:sp]
-			if !isValidAlgoToken(algo) {
-				return nil, errors.New("malformed bolt-gitlink header: invalid algorithm token")
-			}
-			if string(algo) != HeaderAlgoToken {
-				unknownSet[string(algo)] = struct{}{}
+			if !isB3 {
 				skipCont = true
 				continue
 			}
 			lastWasBoltB3 = true
-			parts := strings.Split(string(rest[sp+1:]), " ")
+			parts := strings.Split(payload, " ")
 			if len(parts) != 2 {
 				return nil, fmt.Errorf("malformed bolt-gitlink blake3 header: expected <sha1> <blake3>, got %d fields", len(parts))
 			}

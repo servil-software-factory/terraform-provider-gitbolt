@@ -423,8 +423,7 @@ func InspectCommitChainInSession(
 		}
 	}
 
-	// Fast path on cache hit: tip already verified in this session!
-	if info, ok := sess.verified[tip]; ok {
+	finalizeReport := func(info *verifiedCommitInfo) (*VerifyReport, error) {
 		var tipDig *Digest
 		if d, ok := sess.commits[tip]; ok {
 			copyD := d
@@ -456,20 +455,7 @@ func InspectCommitChainInSession(
 		if len(grafts) > 0 {
 			ancestryKind = AncestryShallowBoundary
 		}
-		if expectedDigest != nil && tipDig != nil && *tipDig != *expectedDigest {
-			return &VerifyReport{
-				CommitOID:                  tip,
-				Digest:                     tipDig,
-				Status:                     StatusDigestMismatch,
-				StatusDetail:               fmt.Sprintf("commit %s BLAKE3 digest mismatch: expected %s, got %s", tip.Hex(), expectedDigest.Hex(), tipDig.Hex()),
-				UnknownCompanionAlgorithms: info.unknownCompanionAlgorithms,
-				AncestryKind:               ancestryKind,
-				ShallowGrafts:              grafts,
-				Submodules:                 info.tipSubmodules,
-				ShallowBoundaryHit:         len(grafts) > 0,
-			}, nil
-		}
-		return &VerifyReport{
+		rep := &VerifyReport{
 			CommitOID:                  tip,
 			Digest:                     tipDig,
 			Status:                     info.status,
@@ -477,9 +463,22 @@ func InspectCommitChainInSession(
 			AncestryKind:               ancestryKind,
 			ShallowGrafts:              grafts,
 			Submodules:                 info.tipSubmodules,
+			CarryingCommits:            carryingCommits,
+			PlainCommits:               plainCommits,
 			TipCarriesLines:            info.status == StatusVerified,
 			ShallowBoundaryHit:         len(grafts) > 0,
-		}, nil
+		}
+		if expectedDigest != nil && tipDig != nil && *tipDig != *expectedDigest {
+			rep.Status = StatusDigestMismatch
+			rep.StatusDetail = fmt.Sprintf("commit %s BLAKE3 digest mismatch: expected %s, got %s", tip.Hex(), expectedDigest.Hex(), tipDig.Hex())
+			rep.TipCarriesLines = false
+		}
+		return rep, nil
+	}
+
+	// Fast path on cache hit: tip already verified in this session!
+	if info, ok := sess.verified[tip]; ok {
+		return finalizeReport(info)
 	}
 
 	type pending struct {
@@ -668,71 +667,16 @@ func InspectCommitChainInSession(
 	}
 
 	tipInfo := localVerified[tip]
-	for k, v := range localVerified {
-		sess.verified[k] = v
+	rep, err := finalizeReport(tipInfo)
+	if err != nil {
+		return nil, err
 	}
-
-	var tipDig *Digest
-	if d, ok := sess.commits[tip]; ok {
-		copyD := d
-		tipDig = &copyD
-	} else if needTipDigest || expectedDigest != nil {
-		d, _, err := ComputeCommitDigest(store, ctx, tip, sess)
-		if err != nil {
-			if se, ok := isStoreErr(err); ok {
-				if allowShallow && expectedDigest == nil && se.Missing {
-					if grafts, gerr := plainShallowGrafts(store, tip); gerr == nil && len(grafts) > 0 {
-						tipDig = nil
-					} else {
-						return nil, se
-					}
-				} else {
-					return nil, se
-				}
-			} else {
-				return failReport(StatusMalformed, err.Error(), tipInfo.unknownCompanionAlgorithms), nil
-			}
-		} else {
-			copyD := d
-			tipDig = &copyD
+	if rep.Status != StatusDigestMismatch && rep.Status != StatusMalformed {
+		for k, v := range localVerified {
+			sess.verified[k] = v
 		}
 	}
-
-	grafts := sortedOIDsFromSet(tipInfo.reachableGrafts)
-	ancestryKind := AncestryCompleteToRoots
-	if len(grafts) > 0 {
-		ancestryKind = AncestryShallowBoundary
-	}
-
-	if expectedDigest != nil && tipDig != nil && *tipDig != *expectedDigest {
-		return &VerifyReport{
-			CommitOID:                  tip,
-			Digest:                     tipDig,
-			Status:                     StatusDigestMismatch,
-			StatusDetail:               fmt.Sprintf("commit %s BLAKE3 digest mismatch: expected %s, got %s", tip.Hex(), expectedDigest.Hex(), tipDig.Hex()),
-			UnknownCompanionAlgorithms: tipInfo.unknownCompanionAlgorithms,
-			AncestryKind:               ancestryKind,
-			ShallowGrafts:              grafts,
-			Submodules:                 tipInfo.tipSubmodules,
-			CarryingCommits:            carryingCommits,
-			PlainCommits:               plainCommits,
-			ShallowBoundaryHit:         len(grafts) > 0,
-		}, nil
-	}
-
-	return &VerifyReport{
-		CommitOID:                  tip,
-		Digest:                     tipDig,
-		Status:                     tipInfo.status,
-		UnknownCompanionAlgorithms: tipInfo.unknownCompanionAlgorithms,
-		AncestryKind:               ancestryKind,
-		ShallowGrafts:              grafts,
-		Submodules:                 tipInfo.tipSubmodules,
-		CarryingCommits:            carryingCommits,
-		PlainCommits:               plainCommits,
-		TipCarriesLines:            tipInfo.status == StatusVerified,
-		ShallowBoundaryHit:         len(grafts) > 0,
-	}, nil
+	return rep, nil
 }
 
 // VerifyCheckedOutSubmodules independently verifies checked-out submodule repositories
